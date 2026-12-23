@@ -13,22 +13,57 @@ final class HistoryWindow: NSObject, ObservableObject, NSWindowDelegate {
   @Published var error: String?
   private var window: NSWindow?
   private var storage: HistoryStore?
+  private let directory: URL
+
+  init(directory: URL = HistoryStore.directory) {
+    self.directory = directory
+    super.init()
+  }
 
   private func store() throws -> HistoryStore {
     if let storage { return storage }
-    let db = try HistoryStore()
+    let db = try HistoryStore(directory: directory)
     storage = db
     return db
   }
 
-  func record(date: Date, app: String, original: String, text: String, seconds: Double) {
+  var savingChanged: ((Bool) -> Void)?
+  var didClear: (() -> Void)?
+  @Published private(set) var unsaved: [Transcript] = []
+
+  func latest() -> Transcript? {
     do {
-      try store().save(date: date, app: app, original: original, text: text, seconds: seconds)
-      if window != nil { refresh() }
+      guard let row = try store().latest() else { return nil }
+      return Transcript(date: row.date, app: row.app, original: row.original,
+                        text: row.text, seconds: row.seconds)
     } catch {
-      self.error = "Couldn’t save this dictation. Check the LocalType folder and available disk space."
+      self.error = "Couldn’t read the latest dictation."
+      return nil
     }
   }
+
+  @discardableResult
+  func record(_ transcript: Transcript) -> Bool {
+    unsaved.append(transcript)
+    retryWrites()
+    return unsaved.isEmpty
+  }
+
+  func retryWrites() {
+    while let entry = unsaved.first {
+      do {
+        try store().save(date: entry.date, app: entry.app, original: entry.original,
+                         text: entry.text, seconds: entry.seconds)
+        unsaved.removeFirst()
+      } catch {
+        storage = nil
+        break
+      }
+    }
+    if window != nil { refresh() }
+  }
+
+  func forgetPendingWrites() { unsaved.removeAll() }
 
   func refresh() {
     do { entries = try store().entries() }
@@ -45,7 +80,9 @@ final class HistoryWindow: NSObject, ObservableObject, NSWindowDelegate {
   func clear() {
     do {
       try store().clear()
+      forgetPendingWrites()
       entries.removeAll()
+      didClear?()
     } catch { self.error = "Couldn’t clear the history database." }
   }
 
@@ -158,6 +195,14 @@ private struct HistoryView: View {
         }.labelsHidden().frame(width: 130)
       }
       summary(rows)
+      if !model.unsaved.isEmpty {
+        HStack {
+          Text("History write failed. \(model.unsaved.count) unsaved in memory until quit.")
+            .foregroundStyle(.orange)
+          Spacer()
+          Button("Retry saving") { model.retryWrites() }
+        }
+      }
       if let message = model.error {
         HStack { Text(message).foregroundStyle(.orange); Spacer(); Button("Dismiss") { model.error = nil } }
       }
@@ -175,12 +220,12 @@ private struct HistoryView: View {
       }
       Divider()
       HStack {
-        Toggle("Save history", isOn: Binding(get: { !paused }, set: { paused = !$0 }))
+        Toggle("Save history", isOn: Binding(get: { !paused }, set: { paused = !$0; model.savingChanged?($0) }))
           .toggleStyle(.switch).controlSize(.small)
         Text(paused ? "Paused" : "Local text only").foregroundStyle(.secondary)
         Spacer()
         Button("Show in Finder") { model.reveal() }
-        Button("Clear History…") { model.confirmClear = true }.disabled(model.entries.isEmpty)
+        Button("Clear History…") { model.confirmClear = true }.disabled(model.entries.isEmpty && model.unsaved.isEmpty)
       }
     }
     .padding(20).frame(minWidth: 600, minHeight: 410)

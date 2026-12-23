@@ -79,7 +79,7 @@ enum Indicator {
 }
 
 final class Pulse: NSView {
-  private weak var source: Capture?
+  private(set) weak var source: Capture?
   private var link: CADisplayLink?
   private var envelopes = VoiceBands.centers.map { _ in MeterEnvelope() }
   private var targets = VoiceBands.silent

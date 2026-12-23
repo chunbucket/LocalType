@@ -74,10 +74,15 @@ final class HistoryStore {
       sqlite3_step(s) == SQLITE_DONE else { throw Failure.database }
   }
 
-  func entries() throws -> [DictationEntry] {
+  // A retry can insert an older recording after a newer one.
+  func latest() throws -> DictationEntry? { try read(latestOnly: true).first }
+  func entries() throws -> [DictationEntry] { try read(latestOnly: false) }
+
+  private func read(latestOnly: Bool) throws -> [DictationEntry] {
     let s = try prepare("""
-      SELECT id, recorded, app, original, transcript, seconds, words FROM history ORDER BY id DESC
-      """)
+      SELECT id, recorded, app, original, transcript, seconds, words FROM history
+      ORDER BY recorded DESC, id DESC
+      """ + (latestOnly ? " LIMIT 1" : ""))
     defer { sqlite3_finalize(s) }
     var rows: [DictationEntry] = []
     while true {

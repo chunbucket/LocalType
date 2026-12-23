@@ -100,6 +100,13 @@ final class Capture {
   private let engine = AVAudioEngine()
   private let lock = NSLock()
   private var chunks = [AVAudioPCMBuffer]()
+  private var frameCount = 0
+  var recordedSeconds: TimeInterval {
+    lock.withLock {
+      guard let rate = chunks.first?.format.sampleRate, rate > 0 else { return 0 }
+      return Double(frameCount) / rate
+    }
+  }
   private var handler: (([Double]) -> Void)?
   var meter: (([Double]) -> Void)? {
     get { lock.withLock { handler } }
@@ -127,6 +134,7 @@ final class Capture {
       }
       let update = lock.withLock {
         self.chunks.append(copy)
+        self.frameCount += Int(copy.frameLength)
         return self.handler
       }
       if let update, let samples = copy.floatChannelData?[0], copy.frameLength > 0 {
@@ -141,12 +149,19 @@ final class Capture {
   // Pause hardware between taps. Reuse the prepared graph without retaining first-tap audio.
   func pauseForLock() {
     engine.pause()
-    lock.withLock { chunks.removeAll() }
+    clearTap()
   }
 
   func resumeLocked() throws {
-    lock.withLock { chunks.removeAll() }
+    clearTap()
     try engine.start()
+  }
+
+  private func clearTap() {
+    lock.withLock {
+      chunks.removeAll()
+      frameCount = 0
+    }
   }
 
   func stop() -> [AVAudioPCMBuffer] {
@@ -166,7 +181,7 @@ enum Failure: LocalizedError {
   }
 }
 
-private func recognizeShortEnglish(_ buffer: AVAudioPCMBuffer) async throws -> String? {
+private func recognizeEnglish(_ buffer: AVAudioPCMBuffer) async throws -> String? {
   guard SpeechTranscriber.isAvailable,
     await SpeechTranscriber.installedLocales.contains(where: {
       $0.identifier.replacingOccurrences(of: "-", with: "_") == "en_US"
@@ -223,12 +238,16 @@ actor Recognizer {
     let models = try AsrModels.loadLocal(from: directory)
     manager = AsrManager(models: models)
   }
-  func recognize(_ chunks: [AVAudioPCMBuffer]) async throws -> String {
+  func recognize(_ chunks: [AVAudioPCMBuffer], retry: Bool = false) async throws -> String {
     let count = chunks.reduce(0) { $0 + $1.frameLength }
-    guard let format = chunks.first?.format, Double(count) > format.sampleRate * 0.25,
-      let audio = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count), let manager
-    else { throw Failure.short }
-    audio.frameLength = count
+    guard let format = chunks.first?.format, count > 0,
+      retry || Double(count) > format.sampleRate * 0.25 else { throw Failure.short }
+    // A manual retry can include a clipped word too short for the first pass.
+    // Give the decoder a silent ending without changing the stored recording.
+    let padding = retry ? AVAudioFrameCount(format.sampleRate * 0.4) : 0
+    guard let audio = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count + padding),
+      let manager else { throw Failure.noMic }
+    audio.frameLength = count + padding
     let target = UnsafeMutableAudioBufferListPointer(audio.mutableAudioBufferList)
     var offset = 0
     for chunk in chunks {
@@ -241,14 +260,33 @@ actor Recognizer {
       }
       offset += Int(sources[0].mDataByteSize)
     }
-    // Select before inference. No second decode or text arbitration.
-    if Double(count) <= format.sampleRate * 6, let text = try await recognizeShortEnglish(audio) {
-      return text
+    if padding > 0 {
+      for buffer in target {
+        guard let base = buffer.mData, offset <= Int(buffer.mDataByteSize) else { throw Failure.noMic }
+        memset(base.advanced(by: offset), 0, Int(buffer.mDataByteSize) - offset)
+      }
     }
-    var state = try TdtDecoderState()
-    let raw = try await manager.transcribe(audio, decoderState: &state).text.trimmingCharacters(
-      in: .whitespacesAndNewlines)
-    return raw
+    // A blank short result or a Speech framework error must not lose a take.
+    // Return a good result immediately. Never merge or rewrite the two decodes.
+    func parakeet() async throws -> String {
+      var state = try TdtDecoderState()
+      return try await manager.transcribe(audio, decoderState: &state).text
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if Double(count) <= format.sampleRate * 6 {
+      if let text = try? await recognizeEnglish(audio), !text.isEmpty { return text }
+      try Task.checkCancellation()
+      return try await parakeet()
+    }
+    do {
+      let result = try await parakeet()
+      if !result.isEmpty { return result }
+    } catch {
+      try Task.checkCancellation()
+      if let text = try? await recognizeEnglish(audio), !text.isEmpty { return text }
+      throw error
+    }
+    return try await recognizeEnglish(audio) ?? ""
   }
 }
 

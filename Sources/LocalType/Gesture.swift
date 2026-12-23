@@ -3,12 +3,24 @@ import Foundation
 
 struct FnGesture {
   enum Action { case start, discard, finish, lock, ignore }
-  static let tapLimit = 0.32
-  static func lockInterval(_ system: Double) -> Double { max(0.42, min(0.65, system)) }
+  static let tapLimit = 0.42
+  static func lockInterval(_ system: Double) -> Double { max(0.65, min(0.85, system)) }
+  // Dedicated Fn keys can report modifier changes, key transitions, or both.
+  // Never treat an arrow key carrying the secondary-Fn flag as Fn itself.
+  static func transition(type: CGEventType, key: Int64, flags: CGEventFlags) -> Bool? {
+    guard key == 63 else { return nil }
+    switch type {
+    case .flagsChanged: return flags.contains(.maskSecondaryFn)
+    case .keyDown: return true
+    case .keyUp: return false
+    default: return nil
+    }
+  }
   private var pressed: Double?
   private var firstTap: Double?
   private(set) var locked = false
-  mutating func handle(down: Bool, at time: Double, interval: Double) -> Action {
+  mutating func handle(down: Bool, at time: Double, interval: Double,
+                       capturedSeconds: TimeInterval = 0) -> Action {
     if down {
       guard pressed == nil else { return .ignore }
       if locked {
@@ -27,7 +39,9 @@ struct FnGesture {
     guard let start = pressed else { return .ignore }
     pressed = nil
     if locked { return .ignore }
-    if time - start < Self.tapLimit {
+    // Only a genuinely short press can arm the double-tap. Never clear a
+    // recording long enough to be a hold, even if both edges arrive together.
+    if (0..<Self.tapLimit).contains(time - start), capturedSeconds < Self.tapLimit {
       firstTap = time
       return .discard
     }

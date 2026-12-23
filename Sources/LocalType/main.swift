@@ -217,7 +217,7 @@ let recognizer = Recognizer()
             && event(false, 0.3) == .ignore && g.locked && event(true, 3) == .finish
             && event(false, 3.1) == .ignore)
         precondition(event(true, 4) == .start && event(false, 5) == .finish)
-        for gap in [0.035, 0.19, 0.39] {
+        for gap in [0.035, 0.19, 0.39, 0.56, 0.64] {
           g = FnGesture()
           precondition(event(true, 0) == .start && event(true, 0.01) == .ignore)
           precondition(event(false, 0.29) == .discard && event(false, 0.30) == .ignore)
@@ -225,7 +225,14 @@ let recognizer = Recognizer()
           precondition(g.locked && event(true, 2) == .finish && event(false, 2.1) == .ignore)
         }
         precondition(event(true, 3) == .start && event(false, 3.08) == .discard)
-        precondition(event(true, 4) == .start && !g.locked && event(false, 4.4) == .finish)
+        precondition(event(true, 4) == .start && !g.locked && event(false, 4.5) == .finish)
+        precondition(FnGesture.transition(type: .keyDown, key: 63, flags: []) == true)
+        precondition(FnGesture.transition(type: .keyUp, key: 63, flags: []) == false)
+        precondition(FnGesture.transition(type: .flagsChanged, key: 63, flags: .maskSecondaryFn) == true)
+        precondition(FnGesture.transition(type: .keyDown, key: 123, flags: .maskSecondaryFn) == nil)
+        g = FnGesture()
+        precondition(event(true, 0) == .start && event(false, 0.38) == .discard)
+        precondition(event(true, 0.94) == .lock && event(false, 1.02) == .ignore && g.locked)
         print("Fn hold, double tap, duplicate events, timeout and unlock passed")
         let sample =
           "Wow, it's ready?Can we like use the the model to fix the grammar? How fast how much time does this take?"
@@ -306,26 +313,36 @@ let recognizer = Recognizer()
     let face = CapsuleContent(frame: NSRect(x: 0, y: 0, width: 46, height: 46))
     var pulse: Pulse { face.meter }
     var label: NSTextField { face.caption }
-    var tap: CFMachPort?
+    private let fnMonitor = FnMonitor()
     var hotkey: EventHotKeyRef?
-    var recording: Capture?
+    var recording: Capture? {
+      didSet { fnMonitor.setRecording(recording != nil) }
+    }
     private var pausedTap: Capture?
+    private var pendingPill: DispatchWorkItem?
     var activeKey: String?
     var target: NSRunningApplication?
     var ready = false
-    var busy = false
+    private let dictations = DictationBuffer()
     var boundary: PasteBoundary?
-    static let pasteMarker: Int64 = 0x4C54_5950
-    var last = ""
-    var original = ""
+    private var lastPasteAt = -Double.infinity
+    private var finishingBeforeQuit = false
     private let history = MainActor.assumeIsolated { HistoryWindow() }
     private var saveCurrent = false
+    private var startedAt = Date()
     private var historyEnabled: Bool { !UserDefaults.standard.bool(forKey: "pauseHistory") }
 
     @MainActor @objc func showHistory() { history.present() }
-    @objc func toggleHistory() {
+    @MainActor @objc func toggleHistory() {
       UserDefaults.standard.set(historyEnabled, forKey: "pauseHistory")
-      if !historyEnabled { saveCurrent = false }
+      historySettingChanged(historyEnabled)
+    }
+    @MainActor private func historySettingChanged(_ enabled: Bool) {
+      if !enabled {
+        saveCurrent = false
+        dictations.disableSaving()
+        history.forgetPendingWrites()
+      }
     }
     var token = 0
     var cancelTimer: Timer?
@@ -333,6 +350,14 @@ let recognizer = Recognizer()
     var polish: Bool { UserDefaults.standard.bool(forKey: "polish") }
     var removeFillers: Bool { !UserDefaults.standard.bool(forKey: "keepHesitations") }
     var clean: Bool { !UserDefaults.standard.bool(forKey: "verbatim") }
+    @MainActor private func restoreHistory() {
+      history.savingChanged = { [weak self] enabled in self?.historySettingChanged(enabled) }
+      history.didClear = { [weak self] in
+        self?.dictations.disableSaving()
+        self?.dictations.discardRetries()
+      }
+      if historyEnabled, let latest = history.latest() { dictations.remember(latest) }
+    }
     func applicationDidFinishLaunching(_ note: Notification) {
       UserDefaults.standard.register(defaults: ["polish": false, "verbatim": true])
       if let rgb = UserDefaults.standard.array(forKey: "indicatorRGB") as? [Double], rgb.count == 3
@@ -367,6 +392,7 @@ let recognizer = Recognizer()
       }
       shortcuts()
       Task { @MainActor in
+        restoreHistory()
         do {
           try await recognizer.prepare()
           guard await AVCaptureDevice.requestAccess(for: .audio) else {
@@ -376,7 +402,7 @@ let recognizer = Recognizer()
           }
           ready = true
           setupFn()
-          if tap == nil {
+          if !fnMonitor.installed {
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
             permissionTimer = Timer.scheduledTimer(
               timeInterval: 2, target: self, selector: #selector(setupFn), userInfo: nil,
@@ -390,8 +416,20 @@ let recognizer = Recognizer()
         }
       }
     }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+      guard dictations.processing else { return .terminateNow }
+      finishingBeforeQuit = true
+      return .terminateLater
+    }
+    private func displayLock(_ locked: Bool) {
+      item.button?.image = NSImage(systemSymbolName: locked ? "lock.fill" : "waveform",
+        accessibilityDescription: locked ? "LocalType locked" : "LocalType")
+    }
     func idle() {
-      status.title = tap == nil ? "Hold ⌃⌥Space · Copy only" : "Hold Fn · Double-tap to lock"
+      guard recording == nil else { return }
+      displayLock(false)
+      if dictations.processing { status.title = "Transcribing…" }
+      else { status.title = fnMonitor.installed ? "Hold Fn · Double-tap to lock" : "Hold ⌃⌥Space · Copy only" }
     }
     func preview() {
       show("Listening", listening: true)
@@ -495,51 +533,36 @@ let recognizer = Recognizer()
       }
     }
     @objc func setupFn() {
-      guard tap == nil, AXIsProcessTrusted() else { return }
-      let mask = [
-        CGEventType.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-      ].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-      tap = CGEvent.tapCreate(
-        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-        eventsOfInterest: CGEventMask(mask),
-        callback: { _, type, event, ptr in
-          let c = Unmanaged<Controller>.fromOpaque(ptr!).takeUnretainedValue()
-          if type != .flagsChanged
-            && event.getIntegerValueField(.eventSourceUserData) != Controller.pasteMarker
-          {
-            c.boundary = nil
+      guard !fnMonitor.installed, AXIsProcessTrusted() else { return }
+      fnMonitor.onEvent = { [weak self] input, time in
+        guard let self else { return }
+        switch input {
+        case .fn(let down): self.fn(down, time)
+        case .pointer: self.boundary = nil
+        case .key(let escape):
+          self.boundary = nil
+          if self.pausedTap != nil { self.clearPausedTap() }
+          else if escape { self.cancel() }
+          else if self.activeKey == "Fn" && !self.gesture.locked {
+            self.stop("Fn", delivery: .recoverOnly)
           }
-          if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            c.cancel()
-            if let tap = c.tap { CGEvent.tapEnable(tap: tap, enable: true) }
-          } else if type == .flagsChanged && event.getIntegerValueField(.keyboardEventKeycode) == 63
-          {
-            let down = event.flags.contains(.maskSecondaryFn)
-            let time = Double(event.timestamp) / 1e9
-            DispatchQueue.main.async { c.fn(down, time) }
-            return nil
-          } else if type == .keyDown && c.pausedTap != nil {
-            c.clearPausedTap()
-          } else if type == .keyDown && c.recording != nil
-            && event.getIntegerValueField(.keyboardEventKeycode) == 53
-          {
-            c.cancel()
-            return nil
-          } else if type == .keyDown && c.activeKey == "Fn" && !c.gesture.locked {
-            c.cancel()
-          }
-          return Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-      if let tap {
-        CFRunLoopAddSource(
-          CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        permissionTimer?.invalidate()
-        if !busy && recording == nil {
-          idle()
-          show(status.title)
+        case .pass, .globe: break
         }
       }
+      fnMonitor.onInterruption = { [weak self] in self?.interrupted() }
+      fnMonitor.install()
+      guard fnMonitor.installed else { return }
+      NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wakeFn),
+        name: NSWorkspace.didWakeNotification, object: nil)
+      permissionTimer?.invalidate()
+      if !dictations.processing && recording == nil {
+        idle()
+        show(status.title)
+      }
+    }
+    @objc private func wakeFn(_ notification: Notification) {
+      interrupted()
+      fnMonitor.reenable()
     }
     func shortcuts() {
       var events = [
@@ -564,8 +587,10 @@ let recognizer = Recognizer()
         EventHotKeyID(signature: 0x4C54_5950, id: 1), GetApplicationEventTarget(), 0, &hotkey)
     }
     func fn(_ down: Bool, _ time: Double) {
-      guard ready, !busy, activeKey == nil || activeKey == "Fn" else { return }
-      switch gesture.handle(down: down, at: time, interval: NSEvent.doubleClickInterval) {
+      guard ready, activeKey == nil || activeKey == "Fn" else { return }
+      let seconds = down ? 0 : (recording?.recordedSeconds ?? 0)
+      switch gesture.handle(down: down, at: time, interval: NSEvent.doubleClickInterval,
+                            capturedSeconds: seconds) {
       case .start: start("Fn")
       case .lock: start("Fn", resume: true)
       case .discard: pauseForSecondTap()
@@ -576,8 +601,16 @@ let recognizer = Recognizer()
     private func pauseForSecondTap() {
       guard let recording else { return }
       cancelTimer?.invalidate()
-      finishIndicator()
+      // Bridge the gap visually, while pausing the mic immediately. A normal
+      // hold still contracts on key-up without waiting for a possible tap.
       recording.pauseForLock()
+      let close = DispatchWorkItem { [weak self, weak recording] in
+        guard let self, let recording, self.pausedTap === recording else { return }
+        self.pendingPill = nil
+        self.finishIndicator()
+      }
+      pendingPill = close
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: close)
       pausedTap = recording
       self.recording = nil
       activeKey = nil
@@ -585,20 +618,31 @@ let recognizer = Recognizer()
       let delay = FnGesture.lockInterval(NSEvent.doubleClickInterval)
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak recording] in
         guard let self, let recording, self.pausedTap === recording else { return }
-        self.clearPausedTap()
+        // Expiring hardware must not erase a timely press queued behind main-thread work.
+        self.pausedTap = nil
+        _ = recording.stop()
       }
     }
 
     private func clearPausedTap() {
+      if let pendingPill {
+        pendingPill.cancel()
+        self.pendingPill = nil
+        finishIndicator()
+      }
       if let pausedTap { _ = pausedTap.stop() }
       pausedTap = nil
       gesture = FnGesture()
     }
 
     func start(_ key: String, resume: Bool = false) {
-      guard ready, !busy, recording == nil else { return }
+      guard ready, !finishingBeforeQuit, recording == nil else { return }
       do {
+        startedAt = Date()
         target = NSWorkspace.shared.frontmostApplication
+        let continuePill = resume && pendingPill != nil && pausedTap != nil
+        pendingPill?.cancel()
+        pendingPill = nil
         let capture: Capture
         if resume, let pausedTap {
           self.pausedTap = nil
@@ -622,8 +666,14 @@ let recognizer = Recognizer()
         saveCurrent = historyEnabled
         recording = capture
         activeKey = key
+        displayLock(gesture.locked)
         status.title = gesture.locked ? "Locked · Tap Fn to finish" : "Listening…"
-        show(status.title, listening: true)
+        if continuePill && capture === pulse.source {
+          face.locked = true
+          pulse.setAccessibilityLabel(status.title)
+        } else {
+          show(status.title, listening: true)
+        }
         cancelTimer = Timer.scheduledTimer(withTimeInterval: 120, repeats: false) { [weak self] _ in
           self?.stop(key)
         }
@@ -642,68 +692,127 @@ let recognizer = Recognizer()
       activeKey = nil
       idle()
     }
-    func stop(_ key: String) {
+    private func interrupted() {
+      if let key = activeKey { stop(key, delivery: .saveOnly) }
+      else { clearPausedTap() }
+    }
+
+    func stop(_ key: String, delivery: Take.Delivery = .paste) {
       guard key == activeKey, let recording else { return }
       cancelTimer?.invalidate()
       gesture = FnGesture()
       finishIndicator()
       let chunks = recording.stop()
       let seconds = chunks.reduce(0.0) { $0 + Double($1.frameLength) / $1.format.sampleRate }
-      let recorded = Date().addingTimeInterval(-seconds)
-      let appName = target?.localizedName ?? "Unknown app"
+      let take = Take(date: startedAt, target: target,
+        app: target?.localizedName ?? "Unknown app", chunks: chunks, seconds: seconds,
+        clean: clean, polish: polish, removeFillers: removeFillers,
+        save: saveCurrent && historyEnabled, delivery: delivery)
       self.recording = nil
       activeKey = nil
-      busy = true
-      status.title = "Transcribing…"
-      Task { @MainActor in
-        defer {
-          busy = false
-          idle()
+      target = nil
+      if delivery == .recoverOnly {
+        // A real Fn shortcut should never paste or enter history. For a longer
+        // recording interrupted by typing, leave explicit recovery available.
+        idle()
+        if seconds >= FnGesture.tapLimit {
+          dictations.retainForRetry(take)
+          notice("Interrupted · Recover in menu")
         }
-        do {
-          let raw = try await recognizer.recognize(chunks)
-          if clean && polish && SystemLanguageModel.default.isAvailable && raw.count > 12 {
-            status.title = "Editing…"
-          }
-          let style = DictationStyle(bundleID: target?.bundleIdentifier)
-          let text = await transcript(raw, clean: clean, polish: polish, style: style, removeFillers: removeFillers)
-          guard !text.isEmpty else {
-            show("No speech detected")
-            return
-          }
-          original = raw
-          last = text
-          // Post the paste first. A copy-only transcript belongs in history too.
-          defer {
-            if saveCurrent && historyEnabled {
-              history.record(date: recorded, app: appName, original: raw, text: text, seconds: seconds)
-            }
-          }
-          guard let target, target.isActive, AXIsProcessTrusted(),
-            let source = CGEventSource(stateID: .combinedSessionState)
-          else {
-            copyLast()
-            show("Copied · Press ⌘V")
-            return
-          }
-          let now = ProcessInfo.processInfo.systemUptime
-          let previous = previousCharacter() ?? boundary?.recent(target.processIdentifier, now: now)
-          guard target.isActive else {
-            copyLast()
-            show("Copied · Press ⌘V")
-            return
-          }
-          copyText(spaced(text, after: previous))
-          boundary = PasteBoundary(pid: target.processIdentifier, end: text.last!, timestamp: now)
-          for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: down)
-            e?.setIntegerValueField(.eventSourceUserData, value: Controller.pasteMarker)
-            e?.flags = .maskCommand
-            e?.post(tap: .cghidEventTap)
-          }
-        } catch { show(error.localizedDescription) }
+        return
+      }
+      guard !chunks.isEmpty else {
+        idle()
+        notice("No microphone audio")
+        return
+      }
+      submit(take)
+    }
+
+    private func notice(_ message: String) {
+      if recording == nil && pausedTap == nil { show(message) }
+    }
+
+    private func submit(_ take: Take) {
+      let startWorker = dictations.enqueue(take)
+      idle()
+      if startWorker {
+        Task { @MainActor in await self.processDictations() }
       }
     }
+
+    @MainActor private func processDictations() async {
+      while let input = dictations.pending.first {
+        do {
+          let raw = try await recognizer.recognize(input.chunks, retry: input.delivery == .copy)
+          if recording == nil && input.clean && input.polish
+              && SystemLanguageModel.default.isAvailable && raw.count > 12 {
+            status.title = "Editing…"
+          }
+          let style = DictationStyle(bundleID: input.target?.bundleIdentifier)
+          let text = await transcript(raw, clean: input.clean, polish: input.polish,
+                                      style: style, removeFillers: input.removeFillers)
+          // Read the current saving permission after recognition and before commit.
+          let take = dictations.pending[0]
+          if raw.isEmpty {
+            dictations.retainForRetry(take)
+            notice("No speech · Retry in menu")
+          } else if text.isEmpty {
+            notice("Only filler words detected")
+          } else {
+            let item = Transcript(date: take.date, app: take.app, original: raw,
+                                  text: text, seconds: take.seconds)
+            dictations.remember(item)
+            // Commit before any Accessibility call or clipboard operation.
+            let saved = !take.save || !historyEnabled || history.record(item)
+            switch take.delivery {
+            case .paste: await deliver(text, to: take.target)
+            case .copy:
+              if copyText(text) { notice("Recovered · Copied") }
+            case .saveOnly:
+              notice("Interrupted · Use Copy last")
+            case .recoverOnly: break
+            }
+            if !saved { notice("History failed · Retry in menu") }
+          }
+        } catch {
+          let take = dictations.pending[0]
+          dictations.retainForRetry(take)
+          notice("Transcription failed · Retry in menu")
+        }
+        _ = dictations.finish()
+        idle()
+      }
+      if finishingBeforeQuit { NSApp.reply(toApplicationShouldTerminate: true) }
+    }
+
+    @MainActor private func deliver(_ text: String, to target: NSRunningApplication?) async {
+      // Give the previous target a chance to read the clipboard on rapid dictations.
+      let remaining = 0.15 - (ProcessInfo.processInfo.systemUptime - lastPasteAt)
+      if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+      guard let target, target.isActive, AXIsProcessTrusted(),
+        let source = CGEventSource(stateID: .combinedSessionState)
+      else {
+        if copyText(text) { notice("Copied · Press ⌘V") }
+        return
+      }
+      let now = ProcessInfo.processInfo.systemUptime
+      let previous = previousCharacter() ?? boundary?.recent(target.processIdentifier, now: now)
+      guard target.isActive else {
+        if copyText(text) { notice("Copied · Press ⌘V") }
+        return
+      }
+      guard copyText(spaced(text, after: previous)) else { return }
+      boundary = PasteBoundary(pid: target.processIdentifier, end: text.last!, timestamp: now)
+      for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: down)
+        e?.setIntegerValueField(.eventSourceUserData, value: FnMonitor.pasteMarker)
+        e?.flags = .maskCommand
+        e?.post(tap: .cghidEventTap)
+      }
+      lastPasteAt = ProcessInfo.processInfo.systemUptime
+    }
+
     private func setIndicatorFrame(_ frame: NSRect) {
       // Keep the display link alive at zero width without moving the top or bottom.
       let width = max(1, frame.width)
@@ -733,11 +842,32 @@ let recognizer = Recognizer()
         self.hud.alphaValue = 1
       }
     }
-    @objc func copyLast() { copyText(last) }
-    @objc func copyOriginal() { copyText(original) }
-    func copyText(_ value: String) {
+    @objc func copyLast() {
+      if !dictations.processing, let item = dictations.latest { copyText(item.text) }
+    }
+    @objc func copyOriginal() {
+      if !dictations.processing, let item = dictations.latest { copyText(item.original) }
+    }
+    @objc private func retryTake(_ sender: NSMenuItem) {
+      guard let id = sender.representedObject as? UUID, let take = dictations.retry(id) else {
+        notice("Recording expired")
+        return
+      }
+      submit(take)
+    }
+    @objc private func discardTake() { dictations.discardRetries() }
+    @MainActor @objc private func retryHistory() {
+      history.retryWrites()
+      notice(history.unsaved.isEmpty ? "Saved to History" : "Couldn’t save to History")
+    }
+    @discardableResult
+    func copyText(_ value: String) -> Bool {
       NSPasteboard.general.prepareForNewContents(with: .currentHostOnly)
-      NSPasteboard.general.setString(value, forType: .string)
+      guard NSPasteboard.general.setString(value, forType: .string) else {
+        notice("Clipboard busy · Use Copy last")
+        return false
+      }
+      return true
     }
     @objc func toggle() {
       if recording == nil { start("menu") } else if let key = activeKey { stop(key) }
@@ -832,12 +962,24 @@ let recognizer = Recognizer()
       menu.addItem(status)
       status.isEnabled = false
       add(
-        recording == nil ? "Start dictation" : "Finish dictation", #selector(toggle), ready && !busy
+        recording == nil ? "Start dictation" : "Finish dictation", #selector(toggle), ready
       )
-      add("Copy last transcript", #selector(copyLast), !last.isEmpty)
-      add("Copy original wording", #selector(copyOriginal), !original.isEmpty)
+      let canCopy = dictations.latest != nil && !dictations.processing
+      let previous = (dictations.retryable.first?.date ?? .distantPast) > (dictations.latest?.date ?? .distantPast)
+      add(previous ? "Copy previous transcript" : "Copy last transcript", #selector(copyLast), canCopy)
+      add("Copy original wording", #selector(copyOriginal), canCopy)
+      for take in dictations.retryable {
+        let stamp = take.date.formatted(date: .omitted, time: .standard)
+        add("Retry and copy · \(stamp) · \(Int(ceil(take.seconds)))s", #selector(retryTake(_:)),
+            recording == nil && !dictations.processing)
+        menu.items.last?.representedObject = take.id
+      }
+      if !dictations.retryable.isEmpty {
+        add("Discard unsaved recordings", #selector(discardTake))
+      }
       menu.addItem(.separator())
-      add(history.error == nil ? "History & Analytics…" : "History & Analytics…  ⚠︎",
+      if !history.unsaved.isEmpty { add("Retry saving to History", #selector(retryHistory)) }
+      add(history.error == nil && history.unsaved.isEmpty ? "History & Analytics…" : "History & Analytics…  ⚠︎",
           #selector(showHistory))
       add("Save Dictation History", #selector(toggleHistory), true, historyEnabled)
       menu.addItem(.separator())
@@ -849,7 +991,7 @@ let recognizer = Recognizer()
       add(
         available ? "Polish with Apple Intelligence" : "Apple Intelligence unavailable",
         #selector(togglePolish), clean && available, clean && polish && available)
-      if tap == nil {
+      if !fnMonitor.installed {
         add(
           ready ? "Allow Accessibility for Fn and paste…" : "Microphone settings…",
           #selector(privacy))

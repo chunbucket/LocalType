@@ -4,21 +4,42 @@ LocalType is an offline dictation app for Apple silicon Macs running macOS 26 or
 
 ## Install
 
-1. Download the arm64 ZIP from [Releases](https://github.com/chunbucket/LocalType/releases/latest). The ZIP includes the Core ML speech model. GitHub’s source archives require a separate build and model download.
-2. To check the download, save the matching SHA-256 file beside the ZIP and run `shasum -a 256 -c LocalType-0.35-arm64.zip.sha256` from that directory.
-3. Unzip, quit any running copy, and move LocalType.app to Applications. Open it and look for the waveform in the menu bar.
-4. The build is ad hoc signed and has no Apple notarization. macOS may block it. If you trust the download, review the app-specific **Open Anyway** option in System Settings → Privacy & Security after the first launch attempt. You can also build from source below.
+1. Download `LocalType.dmg` from [Releases](https://github.com/chunbucket/LocalType/releases/latest) (or `https://ency.world/LocalType.dmg`). The DMG includes the Core ML speech model. GitHub’s source archives require a separate build and model download.
+2. To check the download, save `LocalType.dmg.sha256` beside the DMG and run `shasum -a 256 -c LocalType.dmg.sha256` from that directory.
+3. Open `LocalType.dmg`, quit any running copy, and drag `LocalType.app` to Applications. Open it and look for the waveform in the menu bar.
+4. Releases are Developer ID signed and Apple notarized. You can also build from source below.
 5. Allow microphone access. Enable Accessibility for Fn and automatic paste. Check the history and clipboard behavior below before dictating sensitive text.
 
 The packaged app loads NVIDIA Parakeet TDT 0.6B v3 from its bundle. No account or API key is required. See [third-party credits](THIRD_PARTY.md).
 
 ## Use
 
-In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing” so macOS leaves Fn available. Control-Command-Space still opens Emoji & Symbols. Quit other Fn dictation utilities. Allow Microphone and Accessibility for LocalType. The latter lets the app intercept Fn and send Command-V. Hold Fn alone and speak when the pill appears. Release to transcribe. Taps shorter than 320 ms pause the microphone and discard the first tap’s audio. Double-tap Fn to lock hands-free recording, then tap Fn once to finish. Escape discards recording. Press another key while holding Fn to cancel. Control-Option-Space is the backup hold shortcut. A waveform menu also lets you start and finish manually. Recording ends automatically after two minutes.
+In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing” so macOS leaves Fn available. Control-Command-Space still opens Emoji & Symbols. Quit other Fn dictation utilities. Allow Microphone and Accessibility for LocalType. Accessibility lets the app intercept Fn and send Command-V.
 
-The app replaces the local clipboard with the transcript. Without Accessibility or if another app takes focus, paste manually. Check the insertion point before dictating, especially before switching windows. Clipboard managers and destination apps can keep or sync text independently. Audio stays in memory. The copy shortcuts retain the latest original and cleaned text in memory until quit. The clipboard survives quit.
+| Gesture | Result |
+| --- | --- |
+| Hold Fn | Speak when the glass pill appears. Release to transcribe. |
+| Double-tap Fn | The menu bar waveform turns into a lock. Release both taps, speak, then tap Fn once more to finish. |
+| Escape | Cancel without pasting or saving a transcript. |
+| Control-Option-Space | Hold to dictate if Fn is unavailable. |
 
-LocalType chooses one recognizer per recording. Clips up to six seconds use the installed US English SpeechTranscriber when available. Longer clips and Macs without that speech asset use Parakeet. Short clips are assumed to be English. No second transcript is generated.
+For a double-tap, keep the first press under 420 ms and press again within 650 ms of release. A slower system double-click setting can extend the gap to 850 ms. LocalType measures both key events on the same clock and checks the duration of captured audio before discarding the first tap. A recording with at least 420 ms of audio counts as a hold even if the key events arrive together.
+
+The microphone pauses between taps. The pill stays visible across a short gap. Typing cancels a pending double-tap. If typing interrupts a longer Fn hold, use the recovery menu below. Hands-free dictation continues while typing. The menu also lets you start and finish manually. Recording ends automatically after two minutes.
+
+The app replaces the local clipboard with the transcript. Without Accessibility or if another app takes focus, paste manually. Check the insertion point before dictating, especially before switching windows. Clipboard managers and destination apps can keep or sync text independently. Audio stays in memory. The copy shortcuts keep the most recent successful dictation in memory. With history on, they restore the newest saved entry after a restart. The clipboard survives quit.
+
+Clips up to six seconds start with the installed US English SpeechTranscriber when available. Longer clips start with Parakeet. If the first recognizer returns no text or fails, LocalType tries the other one when available. Both run locally. The first nonempty result wins.
+
+## Recover a dictation
+
+You can start a new recording while the previous one transcribes. Each take keeps its own destination and settings. LocalType processes finished recordings in order and saves successful transcripts before attempting to paste. While a transcription is pending, the copy commands are disabled to prevent copying stale text.
+
+- If a system shortcut listener is interrupted during a recording, LocalType tries to finish the transcript without pasting. Look for **Copy last transcript** or open **History & Analytics**.
+- If the destination field stays empty, check **History & Analytics** for the recording time. The app name identifies the frontmost app when recording started. It cannot confirm that a particular field accepted the paste. Click the intended field and paste the saved entry manually.
+- If recognition fails or typing interrupts a held Fn recording with at least 420 ms of audio, open the waveform menu and choose **Retry and copy** by time. This runs recognition again with a short silent ending and copies the result. Recovering an older clip leaves the newer dictation as the latest.
+- Up to three failed or interrupted clips stay in memory for five minutes each, even if text history is paused. **Discard unsaved recordings** removes them immediately. Quitting releases them. Escape cancels the current take without retaining it for retry. No audio is written to disk.
+- If a history write fails, LocalType keeps the unsaved text in memory and retries on the next save. **Retry saving to History** retries immediately. Pausing, clearing history or quitting clears pending history writes.
 
 By default Remove ums and uhs strips standalone hesitation sounds and tidies nearby punctuation. Turn it off with Clean up speech off for verbatim text plus spacing. Saved history retains the original wording alongside the result. Enable Clean up speech to remove fillers, repeated words and some false starts. For supported inputs longer than 12 characters, optional Apple Intelligence polishing is off by default. It requires an available on-device model and may change meaning. Review edited text. Copy original wording recovers the last unedited transcript. With cleanup enabled, Messages uses a casual, single-paragraph style and drops the final period. Other apps retain standard punctuation. The editor gets the current dictation and the chosen style. It does not read chat history.
 
@@ -28,7 +49,7 @@ For spacing, the app checks one character before the caret in supported apps. If
 
 Open History & Analytics from the waveform menu. Search both versions of the text, filter by app or date, and copy an entry or expand its original wording. The totals reflect the current filters. Words are whitespace-separated tokens in the final text. Words per minute divides that count by the total recorded minutes, including pauses.
 
-Save Dictation History is on by default. Successful dictations across apps, including copy-only results, stay in `~/Library/Application Support/LocalType/History.sqlite` until deleted. Each row contains the start time, recording duration, frontmost app name at recording start, original transcript, final text, and word count. This does not establish whether anything was sent. LocalType does not save audio, typed edits, screen contents, canceled recordings, empty results, or CLI tests.
+Save Dictation History is on by default. Successful dictations across apps, including copy-only results, stay in `~/Library/Application Support/LocalType/History.sqlite` until deleted. Each row contains the start time, recording duration, frontmost app name at recording start, original transcript, final text, and word count. This does not establish whether anything was sent. The database contains no audio, typed edits, screen contents, canceled recordings, empty results, or CLI tests.
 
 Use Save Dictation History to pause future saves. The trash icon deletes one entry, and Clear History deletes all entries regardless of filters. Neither changes the system clipboard, in-memory copy shortcuts, destination apps, or backups. Show in Finder reveals the SQLite file. It is owner-only, with no separate database encryption. Other software running under your account may have access.
 
@@ -45,7 +66,7 @@ For a local build that uses the cached model, quit LocalType first and run
 
 Ad hoc signing may require reauthorizing the app in Privacy & Security after rebuilding.
 
-To build a standalone ZIP and SHA-256 checksum in `dist/`, run `./package.sh` after model setup. This leaves the installed app unchanged.
+To build a standalone DMG and SHA-256 checksum in `dist/`, run `./package.sh` after model setup (set `SIGN_IDENTITY` and `NOTARY_PROFILE` for Developer ID signing and notarization). This leaves the installed app unchanged.
 
 Test speech decoding without microphone access.
 
@@ -53,6 +74,14 @@ Test speech decoding without microphone access.
     .build/release/LocalType --test .build/test.aiff
 
 The smoke test checks the Fn gesture logic, basic cleanup, app styles, spacing and the word music. It does not test the microphone, shortcuts or paste.
+
+Run the input tests without opening the microphone or installing global shortcuts.
+
+    mkdir -p .build
+    swiftc Sources/LocalType/FnMonitor.swift Sources/LocalType/Gesture.swift Tests/Fn/main.swift -o .build/fn-tests
+    .build/fn-tests
+
+The Fn listener handles modifier changes at the hardware event tap. A second listener handles session events and provides a fallback for Fn. The Globe companion event (key code 179) is consumed separately so it cannot count as typing or an extra tap. To check a physical keyboard, double-tap Fn, release both presses and confirm that the lock remains visible for at least a second. Press Escape to discard the test.
 
 ## Indicator
 
@@ -66,6 +95,8 @@ On macOS build 26B131, Pearl uses SwiftUI’s private Siri glass and attending w
 
 Use `.build/release/LocalType --preview` to check the animation with simulated input. Test local files with `.build/release/LocalType --transcribe file1.wav file2.wav`.
 
-Run the storage smoke test against an isolated temporary database.
+Run the queue and storage tests against isolated temporary databases.
+
+    swiftc Sources/LocalType/{Dictation,HistoryStore,HistoryView}.swift Tests/Recovery/main.swift -o .build/recovery-test && .build/recovery-test
 
     swiftc Sources/LocalType/HistoryStore.swift Tests/History/main.swift -o .build/history-smoke && .build/history-smoke
